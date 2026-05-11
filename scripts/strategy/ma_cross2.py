@@ -1,0 +1,466 @@
+import argparse
+import datetime
+import numpy as np
+import backtrader as bt
+import backtrader.indicators as btind
+import logging
+from utils.ohlc_reader import get_df, resample
+
+#from scripts.indicators.bull_flag_ind2 import BullFlagIndicator
+
+logger = logging.getLogger(__name__)
+
+
+# ==================== TREND INDICATOR CLASSES ====================
+
+class RollingLinearRegressionTrend(bt.Indicator):
+    """
+    Detects uptrend using linear regression slope over a rolling window.
+    Non-lagging trend detection based on price regression.
+    """
+    lines = ('trend', 'signal')
+    params = (
+        ('period', 20),
+        ('threshold', 0.001),  # Minimum slope for uptrend
+    )
+
+    def __init__(self):
+        self.addminperiod(self.p.period)
+
+    def next(self):
+        if len(self.data.close) >= self.p.period:
+            # Get recent price data
+            prices = self.data.close.get(size=self.p.period)
+
+            # Calculate linear regression slope
+            x = np.arange(len(prices))
+            y = np.array(prices)
+
+            # Linear regression formula
+            n = len(x)
+            if n > 0:
+                sum_x = np.sum(x)
+                sum_y = np.sum(y)
+                sum_xy = np.sum(x * y)
+                sum_x2 = np.sum(x * x)
+
+                denominator = n * sum_x2 - sum_x * sum_x
+                if denominator != 0:
+                    slope = (n * sum_xy - sum_x * sum_y) / denominator
+                    self.lines.trend[0] = slope
+
+                    # Signal: 1 for uptrend, -1 for downtrend, 0 for neutral
+                    if slope > self.p.threshold:
+                        self.lines.signal[0] = 1
+                    elif slope < -self.p.threshold:
+                        self.lines.signal[0] = -1
+                    else:
+                        self.lines.signal[0] = 0
+                else:
+                    self.lines.trend[0] = 0
+                    self.lines.signal[0] = 0
+            else:
+                self.lines.trend[0] = 0
+                self.lines.signal[0] = 0
+        else:
+            self.lines.trend[0] = 0
+            self.lines.signal[0] = 0
+
+
+class ATRChannelTrend(bt.Indicator):
+    """
+    Detects uptrend using ATR-based price channels.
+    Non-lagging as it uses current price relative to recent range.
+    """
+    lines = ('trend', 'upper', 'lower', 'mid', 'signal')
+    params = (
+        ('period', 14),
+        ('atr_multiplier', 2.0),
+        ('trend_threshold', 0.7),  # % of recent high needed for uptrend
+    )
+
+    def __init__(self):
+        # Calculate ATR
+        self.atr = bt.indicators.AverageTrueRange(period=self.p.period)
+
+        # Calculate moving average for channel center
+        self.sma = bt.indicators.SMA(self.data.close, period=self.p.period)
+
+    def next(self):
+        # Calculate channel bounds
+        atr_value = self.atr[0]
+        current_sma = self.sma[0]
+
+        self.lines.upper[0] = current_sma + (atr_value * self.p.atr_multiplier)
+        self.lines.lower[0] = current_sma - (atr_value * self.p.atr_multiplier)
+        self.lines.mid[0] = current_sma
+
+        # Calculate trend strength based on price position in channel
+        if atr_value > 0:
+            # Normalized position within channel (0 to 1)
+            channel_range = self.lines.upper[0] - self.lines.lower[0]
+            if channel_range > 0:
+                position = (self.data.close[0] - self.lines.lower[0]) / channel_range
+                self.lines.trend[0] = position
+
+                # Signal based on threshold
+                if position > self.p.trend_threshold:
+                    self.lines.signal[0] = 1
+                elif position < (1 - self.p.trend_threshold):
+                    self.lines.signal[0] = -1
+                else:
+                    self.lines.signal[0] = 0
+            else:
+                self.lines.trend[0] = 0.5
+                self.lines.signal[0] = 0
+        else:
+            self.lines.trend[0] = 0.5
+            self.lines.signal[0] = 0
+
+
+class MomentumOscillatorTrend(bt.Indicator):
+    """
+    Detects uptrend using momentum oscillators (RSI + Stochastic).
+    Combines multiple momentum indicators for trend confirmation.
+    """
+    lines = ('trend', 'rsi_signal', 'stoch_signal', 'signal')
+    params = (
+        ('rsi_period', 14),
+        ('stoch_period', 14),
+        ('rsi_overbought', 70),
+        ('rsi_oversold', 30),
+        ('stoch_overbought', 80),
+        ('stoch_oversold', 20),
+    )
+
+    def __init__(self):
+        # RSI indicator
+        self.rsi = bt.indicators.RSI(self.data.close, period=self.p.rsi_period)
+
+        # Stochastic indicator
+        self.stoch = bt.indicators.Stochastic(
+            self.data,
+            period=self.p.stoch_period
+        )
+
+    def next(self):
+        # Get current values
+        rsi_val = self.rsi[0]
+        stoch_k = self.stoch.percK[0]
+        stoch_d = self.stoch.percD[0]
+
+        # Calculate individual signals
+        rsi_signal = 0
+        if rsi_val > 50:
+            rsi_signal = 1
+        elif rsi_val < 50:
+            rsi_signal = -1
+
+        stoch_signal = 0
+        if stoch_k > 50 and stoch_d > 50:
+            stoch_signal = 1
+        elif stoch_k < 50 and stoch_d < 50:
+            stoch_signal = -1
+
+        self.lines.rsi_signal[0] = rsi_signal
+        self.lines.stoch_signal[0] = stoch_signal
+
+        # Combined trend (weighted average)
+        combined = (rsi_signal + stoch_signal) / 2
+        self.lines.trend[0] = combined
+
+        # Final signal based on combined value
+        if combined > 0.5:
+            self.lines.signal[0] = 1
+        elif combined < -0.5:
+            self.lines.signal[0] = -1
+        else:
+            self.lines.signal[0] = 0
+
+
+class VolumeWeightedTrend(bt.Indicator):
+    """
+    Detects uptrend with volume confirmation.
+    Non-lagging as it uses current volume-price relationship.
+    """
+    lines = ('trend', 'vwap', 'volume_ratio', 'signal')
+    params = (
+        ('period', 20),
+        ('volume_threshold', 1.2),  # Volume must be X times average
+        ('price_threshold', 0.005),  # Price must be Y% above VWAP
+    )
+
+    def __init__(self):
+        # Calculate VWAP-like indicator
+        typical_price = (self.data.high + self.data.low + self.data.close) / 3
+        price_volume = typical_price * self.data.volume
+
+        self.rolling_pv = bt.indicators.SumN(price_volume, period=self.p.period)
+        self.rolling_volume = bt.indicators.SumN(self.data.volume, period=self.p.period)
+
+        # Average volume for comparison
+        self.avg_volume = bt.indicators.SMA(self.data.volume, period=self.p.period)
+
+    def next(self):
+        # Calculate VWAP
+        if self.rolling_volume[0] > 0:
+            vwap = self.rolling_pv[0] / self.rolling_volume[0]
+            self.lines.vwap[0] = vwap
+
+            # Calculate volume ratio (current vs average)
+            if self.avg_volume[0] > 0:
+                volume_ratio = self.data.volume[0] / self.avg_volume[0]
+                self.lines.volume_ratio[0] = volume_ratio
+
+                # Calculate trend strength
+                price_vs_vwap = (self.data.close[0] - vwap) / vwap
+
+                # Combine price and volume signals
+                trend_strength = price_vs_vwap * volume_ratio
+                self.lines.trend[0] = trend_strength
+
+                # Generate signal
+                if (trend_strength > self.p.price_threshold and
+                    volume_ratio > self.p.volume_threshold):
+                    self.lines.signal[0] = 1
+                elif (trend_strength < -self.p.price_threshold and
+                      volume_ratio > self.p.volume_threshold):
+                    self.lines.signal[0] = -1
+                else:
+                    self.lines.signal[0] = 0
+            else:
+                self.lines.trend[0] = 0
+                self.lines.signal[0] = 0
+        else:
+            self.lines.trend[0] = 0
+            self.lines.signal[0] = 0
+
+
+class MaCrossStrategy(bt.Strategy):
+
+    def __init__(self, ind=None):
+        self.dataclose = self.datas[0].close
+
+        ma_fast = bt.ind.SMA(period = 5)
+        ma_slow = bt.ind.SMA(period = 10)
+
+        self.crossover = bt.ind.CrossOver(ma_fast, ma_slow, plot=False)
+
+        ma_fast_ht = bt.ind.SMA(self.data0, period = 5)
+        ma_slow_ht = bt.ind.SMA(self.data0, period = 10)
+        ma_200 = bt.ind.SMA(self.data0, period = 200)
+        #ma_200_1D = bt.ind.SMA(self.data1, period = 200)
+        #ma_50 = bt.ind.SMA(self.data0, period = 50)
+        #ma_100 = bt.ind.SMA(self.data0, period = 100)
+        ema_50 = bt.ind.EMA(self.data0, period = 50)
+        ema_100 = bt.ind.EMA(self.data0, period = 100)
+        #vwap_21 = bt.ind.VWAP(self.data0, period = 21)
+        #ma_fast_ht = bt.ind.SMA(self.data1, period = 5)
+        #ma_slow_ht = bt.ind.SMA(self.data1, period = 10)
+
+        self.above = ma_fast_ht > ma_slow_ht
+
+        # Add Bull Flag Indicator
+#        self.bull_flag = BullFlagIndicator(
+#            trend_period=20,
+#            consolidation_period=5,
+#            volatility_ratio=0.9,
+#            min_trend_strength=0.0025
+#        )
+
+        # ==================== ADD TREND INDICATORS ====================
+        # Each indicator will plot in its own subplot
+
+        # 1. Linear Regression Trend
+        self.linreg_trend = RollingLinearRegressionTrend(
+            period=20,
+            threshold=0.001
+        )
+        self.linreg_trend.plotinfo.plotname = "LinReg Trend"
+        self.linreg_trend.plotinfo.subplot = True
+        self.linreg_trend.plotinfo.plotlinelabels = True
+
+        # 2. ATR Channel Trend
+        self.atr_trend = ATRChannelTrend(
+            period=14,
+            atr_multiplier=2.0,
+            trend_threshold=0.7
+        )
+        # Plot ATR trend in separate subplot
+        self.atr_trend.plotinfo.plotname = "ATR Channel Trend"
+        self.atr_trend.plotinfo.subplot = True
+        self.atr_trend.plotinfo.plotlinelabels = True
+
+        # 3. Momentum Oscillator Trend
+        self.momentum_trend = MomentumOscillatorTrend(
+            rsi_period=14,
+            stoch_period=14
+        )
+        self.momentum_trend.plotinfo.plotname = "Momentum Trend"
+        self.momentum_trend.plotinfo.subplot = True
+        self.momentum_trend.plotinfo.plotlinelabels = True
+
+        # 4. Volume Weighted Trend
+        self.volume_trend = VolumeWeightedTrend(
+            period=20,
+            volume_threshold=1.2,
+            price_threshold=0.005
+        )
+        self.volume_trend.plotinfo.plotname = "Volume Trend"
+        self.volume_trend.plotinfo.subplot = True
+        self.volume_trend.plotinfo.plotlinelabels = True
+
+        # Store all trend signals for comparison
+        self.trend_signals = {
+            'linreg': self.linreg_trend.signal,
+            'atr': self.atr_trend.signal,
+            'momentum': self.momentum_trend.signal,
+            'volume': self.volume_trend.signal
+        }
+
+    def log(self, txt, dt=None):
+        #import ipdb; ipdb.set_trace()
+        dt = dt or self.datas[0].datetime.datetime(0)
+        print(f'{dt.isoformat()} {txt}')
+
+    def next(self):
+        # You can use the trend signals in your strategy logic
+        # For example, require at least 3 out of 4 indicators to agree on uptrend
+        uptrend_count = 0
+        for name, signal in self.trend_signals.items():
+            if signal[0] == 1:
+                uptrend_count += 1
+
+        return
+        # Example strategy logic using trend confirmation
+        if not self.position:
+            if self.crossover > 0 and self.above and uptrend_count >= 3:
+                self.log('Buy: ' + str(self.dataclose[0]))
+                self.buy()
+        elif self.crossover < 0 or uptrend_count < 2:
+            self.log(f'Close: {self.dataclose[0]}')
+            self.close()
+
+
+def run_strategy(args=None):
+    args = parse_args(args)
+
+    cerebro = bt.Cerebro()
+    cerebro.broker.setcash(100000.0)
+    cerebro.broker.setcommission(commission=0.001)
+
+    df0 = get_df(symbol=args.market, start=args.fromdate, end=args.todate)
+    df = resample(df0, freq='1H')
+    #df_1D = resample(df0, freq='1D')
+
+    # Create data feed
+    data = bt.feeds.PandasData(
+        dataname=df,
+        datetime=None,
+        open='open',
+        high='high',
+        low='low',
+        close='close',
+        volume='volume',
+        openinterest=None
+    )
+
+#    data_1D = bt.feeds.PandasData(
+#        dataname=df_1D,
+#        datetime=None,
+#        open='open',
+#        high='high',
+#        low='low',
+#        close='close',
+#        volume='volume',
+#        openinterest=None
+#    )
+
+
+    cerebro.adddata(data, name=args.market)
+#    cerebro.adddata(data_1D, name=args.market)
+    #data1 = cerebro.resampledata(data, timeframe = bt.TimeFrame.Minutes, compression = 5, name='5T')
+    #data1.plotinfo.plot = False
+
+    cerebro.addstrategy(MaCrossStrategy)
+
+    cerebro.addanalyzer(bt.analyzers.DrawDown, _name='drawdown')
+    cerebro.addanalyzer(bt.analyzers.Returns, _name='returns')
+
+    # ==================== CONFIGURE PLOTTING ====================
+    # Set up multi-plot configuration
+    #cerebro.plotinfo.plotlog = True
+
+    # Configure the number of subplots (main chart + 4 trend indicators)
+    # Backtrader will automatically arrange them
+
+    # Run strategy
+    print('Starting Portfolio Value: %.2f' % cerebro.broker.getvalue())
+    results = cerebro.run()
+    print('Final Portfolio Value: %.2f' % cerebro.broker.getvalue())
+
+    # Print analyzers
+    strat = results[0]
+
+    if hasattr(strat.analyzers, 'drawdown'):
+        drawdown = strat.analyzers.drawdown.get_analysis()
+        max_dd = drawdown.get('max', {})
+        print(f"Max Drawdown: {max_dd.get('drawdown', 0):.2f}%")
+
+    if hasattr(strat.analyzers, 'returns'):
+        returns = strat.analyzers.returns.get_analysis()
+        rtot = returns.get('rtot', 0)
+        print(f"Total Return: {rtot*100:.2f}%")
+
+    if args.plot:  # Plot if requested to
+        # Configure plot to show all subplots
+        cerebro.plot(
+            style='candle',
+            volume=False,
+            figsize=(16, 12),
+            barup='green',
+            bardown='red',
+            # Increase spacing between subplots
+            subtxtsize=8,
+            # Show all plots
+            #show=False if hasattr(cerebro.plotter, 'iplot') else True
+            show=True
+        )
+
+
+def parse_args(pargs=None):
+    '''
+        python scripts/strategy/ma_cross2.py --fromdate '2015-01-01' --todate='2015-12-31' --market='AAPL' --plot
+    '''
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        description='Divergence/Convergence Line Strategy'
+    )
+
+    parser.add_argument('--fromdate', required=False,
+                       default='2015-01-01',
+                       help='Starting date in YYYY-MM-DD format')
+
+    parser.add_argument('--todate', required=False,
+                       default='2015-12-31',
+                       help='Ending date in YYYY-MM-DD format')
+
+    parser.add_argument('--market', required=False,
+                       default='AAPL',
+                       help='Market symbol (e.g., AAPL)')
+
+    parser.add_argument('--resample', action='store_true',
+                       help='Resample to 15-minute bars')
+
+    parser.add_argument('--plot', action='store_true',
+                       help='Plot the backtest results')
+
+    if pargs is not None:
+        return parser.parse_args(pargs)
+
+    return parser.parse_args()
+
+
+if __name__ == '__main__':
+    run_strategy()
+

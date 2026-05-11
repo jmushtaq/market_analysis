@@ -1,0 +1,12 @@
+# pip install --upgrade pip setuptools wheel
+# pip install git+https://github.com/backtrader2/backtrader
+# git clone https://github.com/backtrader2/backtrader
+# git+https://github.com/backtrader2/backtrader
+# matplotlib==3.2.2
+requests==2.32.4
+pandas==-2.0.3
+ta-lib==0.6.4
+scipy==1.10.1
+ta==0.11.0
+
+
